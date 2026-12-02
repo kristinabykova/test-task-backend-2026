@@ -9,7 +9,7 @@ def create_app() -> Flask:
 
     app.config["SQLALCHEMY_DATABASE_URI"] = os.getenv(
         "DATABASE_URL",
-        "postgresql+psycopg2://postgres:postgres@localhost:5433/crm",
+        "postgresql+psycopg2://postgres:password@localhost:5433/crm",
     )
     app.config["SQLALCHEMY_TRACK_MODIFICATIONS"] = False
 

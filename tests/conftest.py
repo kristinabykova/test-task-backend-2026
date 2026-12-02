@@ -10,7 +10,7 @@ def session(mocker):
         "os.environ",
         {
             "DATABASE_URL": (
-                "postgresql+psycopg2://postgres:postgres" "@localhost:5433/crm_test"
+                "postgresql+psycopg2://postgres:password" "@localhost:5433/crm_test"
             )
         },
     )

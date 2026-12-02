@@ -1,175 +1,335 @@
-import logging
-from typing import Iterator, List, Dict
+from sqlalchemy import delete, insert, select, text, tuple_
 
-from sqlalchemy import delete, select
-from sqlalchemy.orm.attributes import flag_modified
+from abstract_customer import (
+    BATCH_SIZE,
+    bulk_upsert,
+    customer_to_dict,
+    lead_to_dict,
+    contact_to_dict,
+    company_to_dict,
+)
+from amocrm import Customer, Lead, COMPANIES, CONTACTS, amocrm_get
+from models import (
+    db,
+    AbstractCustomer,
+    AmoCustomer,
+    AmoLead,
+    AmoContact,
+    AmoCompany,
+)
+from sync_index import SyncIndex
 
-from abstract_customer import get_abccustomer_by_lead_login, create_or_update_customer, \
-    get_abccustomer_by_amocustomer_login, dict_compare_merge, create_or_update_lead
-from amocrm import Customer, COMPANIES, CONTACTS, Lead, amocrm_get
-from models import db, AbstractCustomer
 
-logger = logging.getLogger(__name__)
+def load_rows(session, model):
+    table = model.__table__
+    pk = list(table.primary_key.columns)
+
+    return {
+        tuple(row[column.name] for column in pk): dict(row)
+        for row in session.execute(select(table)).mappings()
+    }
 
 
-def lead_action(lead: Lead):
-    abstract_customer = db.session.query(AbstractCustomer).filter(
-        AbstractCustomer.amo_leads.op('@>')([{'general': {'id': lead.id}}])).first()
-    lead_login = lead.get_field('Логин')
-    if lead_login:
-        abs_customer_login = get_abccustomer_by_amocustomer_login(lead_login)
-        if abstract_customer is None:
-            abstract_customer = abs_customer_login
-        if abs_customer_login is not None:
-            if abs_customer_login.id != abstract_customer.id:
-                abstract_customer.amo_customers = dict_compare_merge(abstract_customer.amo_customers or [],
-                                                                     abs_customer_login.amo_customers or [])
-                abstract_customer.amo_leads = dict_compare_merge(abstract_customer.amo_leads or [],
-                                                                 abs_customer_login.amo_leads or [])
-                abstract_customer.amo_contacts = dict_compare_merge(abstract_customer.amo_contacts or [],
-                                                                    abs_customer_login.amo_contacts or [])
-                abstract_customer.amo_companies = dict_compare_merge(abstract_customer.amo_companies or [],
-                                                                     abs_customer_login.amo_companies or [])
-                flag_modified(abstract_customer, "amo_customers")
-                flag_modified(abstract_customer, "amo_leads")
-                flag_modified(abstract_customer, "amo_contacts")
-                flag_modified(abstract_customer, "amo_companies")
-                db.session.commit()
-                db.session.flush()
-                db.session.delete(abs_customer_login)
-                db.session.commit()
-                return
+def delete_rows(session, model, keys):
+    table = model.__table__
+    pk = list(table.primary_key.columns)
+    keys = list(keys)
 
-    return create_or_update_lead(abstract_customer, lead)
+    for offset in range(0, len(keys), BATCH_SIZE):
+        batch = keys[offset : offset + BATCH_SIZE]
+
+        session.execute(delete(table).where(tuple_(*pk).in_(batch)))
+
+
+def save_changes(session, model, old_rows, new_rows):
+    changed = [row for key, row in new_rows.items() if old_rows.get(key) != row]
+
+    bulk_upsert(session, model, changed)
+
+    deleted_keys = old_rows.keys() - new_rows.keys()
+    delete_rows(session, model, deleted_keys)
+
+
+def should_keep(row):
+    return "удалить" not in (row["name"] or "").casefold()
 
 
 def collect_leads_customers(is_full=True):
-    """
-     Берем всех покупателей, если его нет в бд - делаем новую запись AbstractCutomer, в него кладем.
-     Есть есть - находим его запись по id и перезаписываем
+    # Получаем данные до открытия транзакции.
+    customers = list(amocrm_get(Customer, _with=f"{COMPANIES},{CONTACTS}"))
+    leads = list(amocrm_get(Lead, _with=CONTACTS))
 
-     Вот так у нас коллектятся все кастомеры
-
-     Далее берутся все лиды. Ищутся их записи в бд по id, если не находится и есть логин
-     - находим его запись по кастомеру с тем же логином, кладем к нему.
-     Если нет логина/нет кастомера - пропускаем. Если нашелся - перезаписываем соответственно
-         abstract_id_customer : {
-        customers: [...],
-        leads: [...],
-        contacts: [...],
-        companies: [...]
-    }
-    """
     session = db.session
-    customers: Iterator[Customer] = amocrm_get(Customer, _with=f"{COMPANIES},{CONTACTS}")
-    logger.info(f"Collected customers {is_full=}")
 
-    ids_map = {}
-    for customer in customers:
-        if is_full is False and customer.status_id == 111349:
-            continue
-        customer_login = customer.get_field('Логин')
-        if not customer_login:
-            continue
-        abstract_customer = session.query(AbstractCustomer).filter(
-            AbstractCustomer.amo_customers.op('@>')([{'general': {'id': customer.id}}])).first()
+    with session.begin():
+        parent_ids = set(session.scalars(select(AbstractCustomer.id)))
 
-        if not abstract_customer:
-            abstract_customer = get_abccustomer_by_lead_login(customer_login)  # почти всегда логины совпадают
-        abstract_customer = create_or_update_customer(abstract_customer, customer)
-        if is_full is True:
-            if abstract_customer.id in ids_map:
-                ids_map[abstract_customer.id]["customers"].append(customer.id)
-                ids_map[abstract_customer.id]["contacts"].extend([c["id"] for c in customer.contacts])
-                ids_map[abstract_customer.id]["companies"].extend([c["id"] for c in customer.companies])
-            else:
-                ids_map[abstract_customer.id] = {
-                    "customers": [customer.id],
-                    "contacts": [c["id"] for c in customer.contacts],
-                    "companies": [c["id"] for c in customer.companies],
-                    "leads": [],
+        old_customers = load_rows(session, AmoCustomer)
+        old_leads = load_rows(session, AmoLead)
+        old_contacts = load_rows(session, AmoContact)
+        old_companies = load_rows(session, AmoCompany)
+
+        customer_rows = old_customers.copy()
+        lead_rows = old_leads.copy()
+
+        merged = {}
+        new_parent_ids = set()
+        reserved_ids = iter(())
+
+        seen_customers = set()
+        seen_leads = set()
+
+        incoming_contacts = []
+        incoming_companies = []
+
+        def resolve(parent_id):
+            if parent_id is None:
+                return None
+
+            path = []
+
+            while parent_id in merged:
+                path.append(parent_id)
+                parent_id = merged[parent_id]
+
+            for item in path:
+                merged[item] = parent_id
+
+            return parent_id
+
+        def create_parent():
+            nonlocal reserved_ids
+
+            parent_id = next(reserved_ids, None)
+
+            if parent_id is None:
+                reserved_ids = iter(
+                    session.scalars(
+                        text("""
+                            SELECT nextval(
+                                pg_get_serial_sequence(
+                                    'abstract_customer', 'id'
+                                )
+                            )
+                            FROM generate_series(1, :size)
+                        """),
+                        {"size": BATCH_SIZE},
+                    ).all()
+                )
+                parent_id = next(reserved_ids)
+
+            new_parent_ids.add(parent_id)
+            return parent_id
+
+        customer_index = SyncIndex(resolve)
+        lead_index = SyncIndex(resolve)
+
+        for row in customer_rows.values():
+            customer_index.add(
+                row["crm_id"],
+                row["login"],
+                row["abstract_customer_id"],
+            )
+
+        for row in lead_rows.values():
+            lead_index.add(
+                row["crm_id"],
+                row["login"],
+                row["abstract_customer_id"],
+            )
+
+        # Обрабатываем покупателей.
+        for customer in customers:
+            if not is_full and customer.status_id == 111349:
+                continue
+
+            login = customer.get_field("Логин")
+
+            if not login:
+                continue
+
+            parent_id = customer_index.find_by_id(customer.id)
+
+            if parent_id is None:
+                parent_id = lead_index.find_by_login(login)
+
+            if parent_id is None:
+                parent_id = create_parent()
+
+            row = customer_to_dict(customer)
+            row["abstract_customer_id"] = parent_id
+
+            customer_rows[(customer.id,)] = row
+            customer_index.add(customer.id, login, parent_id)
+            seen_customers.add(customer.id)
+
+            incoming_contacts.extend(
+                (parent_id, contact) for contact in customer.contacts
+            )
+            incoming_companies.extend(
+                (parent_id, company) for company in customer.companies
+            )
+
+        # Обрабатываем сделки.
+        for lead in leads:
+            if not is_full and lead.status_id == 143:
+                continue
+
+            login = lead.get_field("Логин")
+
+            by_id = lead_index.find_by_id(lead.id)
+            by_login = customer_index.find_by_login(login)
+
+            if by_id is not None and by_login is not None and by_id != by_login:
+                merged[by_login] = by_id
+
+            parent_id = by_id if by_id is not None else by_login
+
+            if parent_id is None:
+                parent_id = create_parent()
+
+            row = lead_to_dict(lead)
+            row["abstract_customer_id"] = parent_id
+
+            lead_rows[(lead.id,)] = row
+            lead_index.add(lead.id, login, parent_id)
+            seen_leads.add(lead.id)
+
+            incoming_contacts.extend((parent_id, contact) for contact in lead.contacts)
+            incoming_companies.extend(
+                (parent_id, company) for company in lead.companies
+            )
+
+        # Актуализируем связи после объединений.
+        for rows in (customer_rows, lead_rows):
+            for key, row in rows.items():
+                rows[key] = {
+                    **row,
+                    "abstract_customer_id": resolve(row["abstract_customer_id"]),
                 }
-        db.session.commit()
 
-    del customers
-    amo_leads: Iterator[Lead] = amocrm_get(Lead, _with=f"{CONTACTS}")
-    logger.info(f"Collected leads {is_full=}")
-    for amo_lead in amo_leads:
-        if is_full is False and amo_lead.status_id == 143:
-            continue
-        try:
-            abc_customer = lead_action(amo_lead)
-            if is_full is True:
-                if abc_customer.id in ids_map:
-                    ids_map[abc_customer.id]["leads"].append(amo_lead.id)
-                    ids_map[abc_customer.id]["contacts"].extend([c["id"] for c in amo_lead.contacts])
-                else:
-                    ids_map[abc_customer.id] = {
-                        "customers": [],
-                        "contacts": [c["id"] for c in amo_lead.contacts],
-                        "companies": [],
-                        "leads": [amo_lead.id],
-                    }
-        except Exception as e:
-            logger.exception(f'{amo_lead} {e}')
-
-    if is_full is False:
-        return
-    try:
-        logger.info("Чистка покупателей общая")
-        stmt = delete(AbstractCustomer).where(
-            AbstractCustomer.id.not_in(ids_map.keys())
+        contact_rows = prepare_nested(
+            old_contacts,
+            incoming_contacts,
+            contact_to_dict,
+            resolve,
+            is_full,
         )
-        db.session.execute(stmt)
-        db.session.commit()
-        logger.info("Чистка покупателей на уровне сущностей")
-        for abc_customer in db.session.scalars(select(AbstractCustomer)).all():
-            filter_abc_customer(abc_customer=abc_customer, ids_map=ids_map)
-    except Exception as e:
-        logger.exception(f"Чистка: {e}")
+        company_rows = prepare_nested(
+            old_companies,
+            incoming_companies,
+            company_to_dict,
+            resolve,
+            is_full,
+        )
+
+        # Очистка только после успешной полной выгрузки.
+        if is_full:
+            customer_rows = {
+                key: row
+                for key, row in customer_rows.items()
+                if row["crm_id"] in seen_customers and should_keep(row)
+            }
+
+            lead_rows = {
+                key: row
+                for key, row in lead_rows.items()
+                if row["crm_id"] in seen_leads and should_keep(row)
+            }
+
+            active_parents = {
+                row["abstract_customer_id"]
+                for rows in (customer_rows, lead_rows)
+                for row in rows.values()
+            }
+        else:
+            active_parents = {
+                resolve(parent_id) for parent_id in parent_ids | new_parent_ids
+            }
+
+        contact_rows = {
+            key: row
+            for key, row in contact_rows.items()
+            if row["abstract_customer_id"] in active_parents
+        }
+
+        company_rows = {
+            key: row
+            for key, row in company_rows.items()
+            if row["abstract_customer_id"] in active_parents
+        }
+
+        # Сначала создаём родительские записи.
+        new_parents = [
+            {"id": parent_id} for parent_id in new_parent_ids & active_parents
+        ]
+
+        for offset in range(0, len(new_parents), BATCH_SIZE):
+            session.execute(
+                insert(AbstractCustomer.__table__).values(
+                    new_parents[offset : offset + BATCH_SIZE]
+                )
+            )
+
+        # Сохраняем только изменённые сущности.
+        save_changes(session, AmoCustomer, old_customers, customer_rows)
+        save_changes(session, AmoLead, old_leads, lead_rows)
+        save_changes(session, AmoContact, old_contacts, contact_rows)
+        save_changes(session, AmoCompany, old_companies, company_rows)
+
+        # Удаляем устаревшие и объединённые родительские записи.
+        delete_rows(
+            session,
+            AbstractCustomer,
+            [(parent_id,) for parent_id in parent_ids - active_parents],
+        )
 
 
-def filter_merge_abstract_customer(abc_customer: AbstractCustomer, attr: str,
-                                   check_ids: List[int]):
-    entity = abc_customer.__getattribute__(attr)
-    for l in entity:
-        entity = [c for c in entity if
-                  'удалить' not in l['general'].get('name').lower() and l['general'].get('id') in check_ids]
-        setattr(abc_customer, attr, entity)
-        flag_modified(abc_customer, attr)
-        db.session.commit()
+def prepare_nested(old_rows, incoming, converter, resolve, is_full):
+    result = {}
+    seen = set()
 
+    # Переносим существующие сущности при объединении.
+    for row in old_rows.values():
+        parent_id = resolve(row["abstract_customer_id"])
+        key = (parent_id, row["crm_id"])
 
-def filter_abc_customer(abc_customer: AbstractCustomer, ids_map: Dict):
-    if abc_customer.amo_leads:
-        try:
-            filter_merge_abstract_customer(abc_customer=abc_customer,
-                                           attr="amo_leads",
-                                           check_ids=ids_map[abc_customer.id]["leads"])
-        except Exception as e:
-            logger.exception(e)
-    if abc_customer.amo_customers:
-        try:
-            filter_merge_abstract_customer(abc_customer=abc_customer,
-                                           attr="amo_customers",
-                                           check_ids=ids_map[abc_customer.id]["customers"])
-        except Exception as e:
-            logger.exception(e)
-    if abc_customer.amo_contacts:
-        try:
-            filter_merge_abstract_customer(abc_customer=abc_customer,
-                                           attr="amo_contacts",
-                                           check_ids=ids_map[abc_customer.id]["contacts"])
-        except Exception as e:
-            logger.exception(e)
-    if abc_customer.amo_companies:
-        try:
-            filter_merge_abstract_customer(abc_customer=abc_customer,
-                                           attr="amo_companies",
-                                           check_ids=ids_map[abc_customer.id]["companies"])
-        except Exception as e:
-            logger.exception(e)
-    if not abc_customer.amo_leads and not abc_customer.amo_customers:
-        db.session.flush()
-        db.session.delete(abc_customer)
-    db.session.commit()
+        if key not in result or row["abstract_customer_id"] == parent_id:
+            result[key] = {
+                **row,
+                "abstract_customer_id": parent_id,
+            }
+
+    for parent_id, entity in incoming:
+        parent_id = resolve(parent_id)
+        key = (parent_id, entity["id"])
+
+        previous = result.get(key, {})
+        payload = {
+            **(previous.get("api_value") or {}),
+            **entity,
+        }
+
+        # CRM может вернуть только ID связанной сущности.
+        prepared = {
+            **payload,
+            "name": payload.get("name") or previous.get("name") or "",
+        }
+
+        for field in ("phone", "inn"):
+            if field not in prepared and field in previous:
+                prepared[field] = previous[field]
+
+        row = converter(prepared)
+        row["api_value"] = payload
+        row["abstract_customer_id"] = parent_id
+
+        result[key] = row
+        seen.add(key)
+
+    if is_full:
+        result = {
+            key: row for key, row in result.items() if key in seen and should_keep(row)
+        }
+
+    return result
